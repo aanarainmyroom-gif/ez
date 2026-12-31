@@ -1,0 +1,1441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Hand Range VR</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#fff;font:15px system-ui,sans-serif;touch-action:none;user-select:none}
+canvas.main{display:block;position:fixed;inset:0}
+#menu{position:fixed;inset:0;background:#101418ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;z-index:5;text-align:center;padding:16px;overflow:auto}
+button{font:600 16px system-ui;padding:12px 20px;border:0;border-radius:10px;background:#ff9d2e;color:#111}
+button.alt{background:#2b333c;color:#fff}
+#bar{position:fixed;top:8px;right:8px;display:none;gap:6px;z-index:4}
+#bar button{padding:8px 12px;font-size:13px}
+#cam{position:fixed;left:8px;bottom:8px;width:min(46vw,80vh);display:none;z-index:3;border:2px solid #fff6;border-radius:8px;overflow:hidden;line-height:0}
+#cam video,#cam canvas{width:100%}
+body.smallcam #cam{width:180px}
+body.hugecam #cam{width:min(94vw,104vh);opacity:.85;pointer-events:none}
+#cam canvas{position:absolute;inset:0;height:100%}
+#cam.mirror{transform:scaleX(-1)}
+#status{position:fixed;top:8px;left:8px;z-index:4;background:#0008;padding:6px 10px;border-radius:8px;display:none;font-size:13px}
+body.vr #cam{width:1px;height:1px;opacity:0.01;border:0}
+body.vr #status{display:none!important}
+body.vr #bar{right:auto;left:50%;transform:translateX(-50%);opacity:.5}
+body.vr #flip,body.vr #center,body.vr #size{display:none}
+#line{position:fixed;left:50%;top:0;bottom:0;width:2px;background:#000;display:none;z-index:2}
+body.vr #line{display:block}
+#wiz{position:fixed;inset:0;display:none;z-index:6;flex-direction:column;align-items:center;justify-content:flex-end;gap:8px;padding:16px;text-align:center;background:#000}
+#wiz #wtext{background:#000c;padding:10px;border-radius:8px;z-index:2}
+#wiz button{z-index:2}
+#wiz #box{position:absolute;left:50%;top:50%;width:40px;height:40px;margin:-22px;border:2px solid #ff9d2e;z-index:2}
+body.wizard #cam{left:0;top:0;bottom:0;right:0;width:100%;height:100%;border:0;z-index:7;display:flex!important;align-items:center}
+body.wizard #cam video{height:100%;object-fit:contain}
+body.wizard #wiz{display:flex;z-index:8;background:transparent}
+body.wizard #bar,body.wizard #status{display:none!important}
+#walk{position:fixed;right:250px;bottom:16px;display:none;z-index:4;padding:18px 26px;opacity:.8}
+body.vr #walk{display:none!important}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h2 style="margin:0">Hand Range VR</h2>
+  <div>Close middle + ring + pinky over a gun to grab it.<br>Pull your index finger to shoot. Open your whole hand to drop.</div>
+  <button id="goVR">Start in VR box</button>
+  <button id="goFlat" class="alt">Start on normal screen</button>
+  <button id="pick" class="alt">Camera: BACK</button>
+  <button id="mode" class="alt">Mode: GUNS</button>
+  <button id="joy" class="alt">Joy-Cons: OFF</button>
+  <button id="setup" class="alt">Set up Joy-Cons</button>
+  <button id="style" class="alt">Hands: SKIN</button>
+  <button id="speed" class="alt">Speed: FAST</button>
+  <button id="count" class="alt">Track: 2 hands</button>
+  <div id="err" style="color:#ff8080;max-width:420px"></div>
+</div>
+<div id="bar">
+  <button id="flip" class="alt">Flip cam</button>
+  <button id="center" class="alt">Recenter</button>
+  <button id="size" class="alt">Cam size</button>
+  <button id="exit" class="alt">Menu</button>
+</div>
+<div id="status"></div>
+<div id="cam"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+<div id="line"></div>
+<button id="walk">WALK</button>
+<div id="wiz"><div id="box"></div><div id="wtext"></div><button id="wskip" class="alt">Skip this step</button></div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const fail = m => { $('err').textContent = m; $('menu').style.display = 'flex'; };
+let THREE, vision;
+try {
+  THREE = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+} catch (e) { fail('Could not load the 3D library. Check your internet and reload.'); throw e; }
+
+// FAST is the default on Android, where mid-range tablets struggle
+let fast = /Android/i.test(navigator.userAgent || ''), handCount = 2;
+const sharpMax = () => Math.min(devicePixelRatio, fast ? .8 : 1.25);
+
+/* ---------- scene ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+let quality = sharpMax(), frames = 0, frameTime = 0, shownFps = 0, aiMs = 0;
+renderer.setPixelRatio(quality);
+renderer.domElement.className = 'main';
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fc3e8);
+scene.fog = new THREE.Fog(0x8fc3e8, 20, 60);
+const camera = new THREE.PerspectiveCamera(70, 1, 0.03, 100);
+camera.position.set(0, 1.6, 0);
+scene.add(camera);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x665544, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(3, 8, 2);
+scene.add(sun);
+
+const materials = new Map();
+const mat = (c, o = {}) => {
+  const key = c + JSON.stringify(o);
+  if (!materials.has(key)) materials.set(key, new THREE.MeshLambertMaterial({ color: c, ...o }));
+  return materials.get(key);
+};
+// Glue all still parts that share a material into one shape
+function merge(group, keep) {
+  const buckets = new Map();
+  for (const m of [...group.children]) {
+    if (!m.isMesh || !m.visible || m === keep) continue;
+    m.updateMatrix();
+    const geo = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+    geo.applyMatrix4(m.matrix);
+    if (!buckets.has(m.material)) buckets.set(m.material, []);
+    buckets.get(m.material).push(geo);
+    group.remove(m);
+  }
+  buckets.forEach((list, material) => {
+    const all = new THREE.BufferGeometry();
+    for (const [name, size] of [['position', 3], ['normal', 3], ['uv', 2]]) {
+      const data = new Float32Array(list.reduce((n, g) => n + g.attributes[name].count * size, 0));
+      let at = 0;
+      list.forEach(g => { data.set(g.attributes[name].array, at); at += g.attributes[name].count * size; });
+      all.setAttribute(name, new THREE.BufferAttribute(data, size));
+    }
+    group.add(new THREE.Mesh(all, material));
+  });
+}
+function box(parent, w, h, d, m, x = 0, y = 0, z = 0, rx = 0) {
+  const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
+  b.position.set(x, y, z); b.rotation.x = rx; parent.add(b); return b;
+}
+// Small painted textures make flat shapes look like real surfaces (almost free to draw)
+function texture(base, draw, rx, ry) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'); x.fillStyle = base; x.fillRect(0, 0, 128, 128);
+  draw(x);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const speckle = colors => x => { for (let i = 0; i < 700; i++) { x.fillStyle = colors[i % colors.length]; x.fillRect(Math.random() * 128, Math.random() * 128, 2 + Math.random() * 2, 2 + Math.random() * 2); } };
+const planks = x => { speckle(['#6e4a2c', '#8c6440'])(x); x.fillStyle = '#3d2817'; for (let i = 0; i < 128; i += 32) { x.fillRect(i, 0, 3, 128); x.fillRect(i, (i * 3) % 128, 32, 3); } };
+const bricks = x => { speckle(['#70767c', '#63696f'])(x); x.fillStyle = '#4a4f55'; for (let y = 0; y < 128; y += 32) { x.fillRect(0, y, 128, 3); for (let i = (y / 32) % 2 * 32; i < 128; i += 64) x.fillRect(i, y, 3, 32); } };
+const textured = map => new THREE.MeshLambertMaterial({ map });
+
+const range = new THREE.Group(); scene.add(range);
+box(range, 16, .1, 45, textured(texture('#a28f6c', speckle(['#8d7a59', '#b7a47f', '#99865f']), 8, 22)), 0, -.05, -18);
+const brickWall = textured(texture('#6b7076', bricks, 20, 2));
+box(range, .3, 3, 45, brickWall, -8, 1.5, -18);
+box(range, .3, 3, 45, brickWall, 8, 1.5, -18);
+box(range, 16, 5, .5, textured(texture('#7c5635', planks, 6, 2)), 0, 2.5, -32);
+for (let z = -5; z > -30; z -= 5) box(range, 16, .01, .06, mat(0xffffff), 0, .006, z);
+for (const x of [-7.8, 7.8]) for (let z = -4; z > -30; z -= 6) box(range, .22, 3.3, .22, mat(0x3b4046), x, 1.65, z);
+for (const [x, z] of [[-3, -6], [3.2, -6.4], [6, -14], [-6, -13]]) {   // sandbags
+  for (let r = 0; r < 3; r++) for (let k = 0; k < 4 - r; k++) {
+    const bag = new THREE.Mesh(new THREE.CapsuleGeometry(.13, .26, 3, 8), mat(0xb59d6b));
+    bag.rotation.z = Math.PI / 2; bag.position.set(x + (k - (3 - r) / 2) * .5, .11 + r * .21, z); bag.scale.z = .85; range.add(bag);
+  }
+}
+
+merge(range);
+
+/* ---------- targets ---------- */
+const targets = [];
+[[-4,1.3,-9],[0,1.5,-11],[4,1.3,-9],[-2,1.8,-17],[3,2,-19],[-5,1.5,-24],[1,1.7,-27],[5,1.6,-23]].forEach(([x,y,z], i) => {
+  const g = new THREE.Group();
+  g.position.set(x, 0, z);
+  box(g, .1, y, .1, mat(0x444444), 0, y / 2, 0);
+  const face = new THREE.Group(); face.position.y = y; g.add(face);
+  box(g, .5, .06, .4, mat(0x333333), 0, .03, 0);
+  face.add(new THREE.Mesh(new THREE.TorusGeometry(.51, .022, 8, 36), mat(0x2b2b2b)));
+  [[.5,0xffffff],[.34,0xd33333],[.18,0xffffff],[.07,0xd33333]].forEach(([r,c], k) => {
+    const m = new THREE.Mesh(new THREE.CircleGeometry(r, 28), mat(c));
+    m.position.z = .01 + k * .004; m.userData.target = i; face.add(m);
+  });
+  range.add(g);
+  targets.push({ g, face, down: 0, baseX: x, move: i > 2 ? .4 + i * .1 : 0 });
+});
+
+/* ---------- guns ---------- */
+// Built along -Z (muzzle forward), grip at the origin.
+// profile() draws the side outline [forward, up] and gives it thickness with soft edges
+function profile(g, points, width, material) {
+  const shape = new THREE.Shape();
+  points.forEach(([u, v], i) => i ? shape.lineTo(u, v) : shape.moveTo(u, v));
+  const bevel = Math.min(.006, width * .25);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: width - bevel * 2, bevelThickness: bevel, bevelSize: bevel * .6, bevelSegments: 2 });
+  geo.translate(0, 0, -width / 2 + bevel); geo.rotateY(Math.PI / 2);
+  const m = new THREE.Mesh(geo, material); g.add(m); return m;
+}
+function tube(g, radius, from, to, y, material, sides = 10) {   // round part along the barrel
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, to - from, sides), material);
+  m.rotation.x = Math.PI / 2; m.position.set(0, y, -(from + to) / 2); g.add(m); return m;
+}
+// Separate part so it can come out of the gun
+function makeMag(type) {
+  const m = new THREE.Group(), steel = mat(0x191b1d);
+  if (type === 'AK') profile(m, [[.105,.02],[.165,.02],[.185,-.035],[.22,-.085],[.265,-.125],[.225,-.155],[.17,-.105],[.13,-.045]], .032, steel);
+  else profile(m, [[.04,.005],[.1,.005],[.115,-.07],[.135,-.125],[.085,-.14],[.06,-.075]], .03, steel);
+  return m;
+}
+function makeGun(type) {
+  const g = new THREE.Group(), ak = type === 'AK';
+  const steel = mat(0x33363a), dark = mat(0x191b1d), poly = mat(0x26282b), shine = mat(0x777d83);
+  const wood = mat(0x9a4f20, { emissive: 0x1c0c04 }), grain = mat(0x6d3413);
+  // trigger guard and trigger
+  const guard = new THREE.Mesh(new THREE.TorusGeometry(.027, .0045, 6, 14, Math.PI), dark);
+  guard.rotation.set(0, Math.PI / 2, Math.PI); guard.position.set(0, .015, -.045); g.add(guard);
+  profile(g, [[.04,.02],[.048,.02],[.043,-.006],[.035,-.006]], .008, shine);
+  if (ak) {
+    profile(g, [[-.075,.018],[.22,.018],[.22,.082],[-.075,.082]], .048, steel);
+    profile(g, [[-.07,.082],[.2,.082],[.185,.103],[.05,.108],[-.055,.101]], .042, dark);   // dust cover
+    profile(g, [[-.035,.02],[.025,.02],[-.015,-.082],[-.07,-.07]], .032, wood);             // grip
+    profile(g, [[-.075,.03],[-.075,.078],[-.3,.048],[-.305,-.045],[-.27,-.05],[-.12,.018]], .04, wood);  // stock
+    profile(g, [[-.305,-.047],[-.318,-.045],[-.313,.05],[-.3,.048]], .042, dark);
+    profile(g, [[.22,.028],[.39,.033],[.39,.068],[.22,.072]], .052, wood);                  // handguard
+    tube(g, .02, .22, .385, .093, wood);
+    for (const u of [.255, .295, .335]) profile(g, [[u,.048],[u+.022,.048],[u+.022,.055],[u,.055]], .055, grain);
+    tube(g, .011, .2, .62, .056, steel); tube(g, .008, .38, .5, .093, steel); tube(g, .004, .39, .6, .04, shine, 6);
+    profile(g, [[.485,.05],[.515,.05],[.505,.118],[.495,.118]], .016, dark);                // front sight
+    profile(g, [[.19,.1],[.23,.1],[.225,.12],[.2,.12]], .022, dark);
+    tube(g, .016, .6, .64, .056, dark);
+    tube(g, .005, .06, .11, .074, shine, 6).position.x = .03;                                // charging handle
+  } else {
+    profile(g, [[-.08,.025],[.19,.025],[.19,.092],[-.06,.092],[-.08,.07]], .044, steel);
+    profile(g, [[.02,.025],[.105,.025],[.11,-.005],[.03,-.005]], .04, steel);              // mag well
+    profile(g, [[-.035,.027],[.02,.027],[-.02,-.08],[-.07,-.068]], .03, poly);
+    profile(g, [[-.19,.02],[-.19,.075],[-.3,.075],[-.315,-.045],[-.275,-.05]], .042, poly);  // stock
+    tube(g, .019, -.2, -.07, .058, dark);
+    tube(g, .034, .19, .43, .058, poly, 12);
+    for (let u = .21; u < .42; u += .035) tube(g, .037, u, u + .012, .058, dark, 12);       // ribbed handguard
+    profile(g, [[-.05,.092],[.17,.092],[.17,.104],[-.05,.104]], .022, dark);                // rail
+    tube(g, .021, -.02, .12, .132, dark, 12); tube(g, .024, .105, .14, .132, dark, 12); tube(g, .023, -.035, -.012, .132, dark, 12);
+    tube(g, .017, .139, .141, .132, new THREE.MeshBasicMaterial({ color: 0x4488ff }), 12);
+    for (const u of [.01, .085]) profile(g, [[u,.1],[u+.02,.1],[u+.02,.115],[u,.115]], .018, steel);
+    tube(g, .01, .43, .66, .058, steel); tube(g, .014, .65, .69, .058, dark);
+    profile(g, [[.44,.06],[.5,.06],[.475,.13],[.462,.13]], .014, dark);
+    tube(g, .006, .02, .06, .07, shine, 6).position.x = .026;
+  }
+  const flash = new THREE.Mesh(new THREE.OctahedronGeometry(.05, 1), new THREE.MeshBasicMaterial({ color: 0xffd45a, transparent: true, opacity: .9 }));
+  flash.position.set(0, .057, ak ? -.66 : -.71); flash.scale.z = 2.2; flash.visible = false; g.add(flash);
+  const magModel = makeMag(type); g.add(magModel);
+  g.userData = { type, flash, magModel, mag: null, chambered: false, ammo: 30, reload: 0, cool: 0, kick: 0,
+    rate: ak ? .1 : .08, spread: ak ? .018 : .008, recoil: ak ? 1 : .6, owner: null };
+  merge(g, flash);
+  scene.add(g);
+  return g;
+}
+const guns = [makeGun('AK'), makeGun('M16'), makeGun('AK'), makeGun('M16')];
+function layDown(gun, i = guns.indexOf(gun)) {
+  gun.userData.owner = null;
+  gun.position.set([-.45, .45, -1.3, 1.3][i], .04, [-.95, -.95, -1.4, -1.4][i]);
+  gun.rotation.set(0, i % 2 ? -.5 : .5, Math.PI / 2);
+  gun.userData.flash.visible = false;
+}
+guns.forEach(layDown);
+
+/* ---------- 3D hands ---------- */
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const UP = new THREE.Vector3(0, 1, 0), tmp = new THREE.Vector3();
+// Thickness at each of the 21 joints, compared with the length of the palm
+const THICK = [.25, .19,.145,.12,.095, .13,.11,.098,.083, .13,.112,.1,.085, .125,.106,.095,.082, .115,.095,.085,.075];
+let handStyle = 'skin';
+const allHands = [];
+const holoMat = (color, opacity) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false });
+function makeHand(color, style) {
+  const group = new THREE.Group(), parts = [];
+  const skin = mat(color, { emissive: color, emissiveIntensity: .12 });
+  const nail = mat(0xffd9cf, { emissive: 0x442222 }), sleeve = mat(0x2f3b4a);
+  const glass = holoMat(0x1fb6ff, .28), wire = new THREE.MeshBasicMaterial({ color: 0x8ff3ff, wireframe: true, transparent: true, opacity: .3 });
+  const dot = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const part = (geo, solid, holo = glass) => {
+    const m = new THREE.Mesh(geo, solid); m.userData = { solid, holo }; m.frustumCulled = false; group.add(m); parts.push(m); return m;
+  };
+  const joints = THICK.map(() => part(new THREE.SphereGeometry(1, 10, 8), skin));
+  // tapered tubes: the far end is thinner than the near end, so fingers look natural
+  const bones = BONES.map(([a, b]) => part(new THREE.CylinderGeometry(THICK[b] / THICK[a], 1, 1, 10, 1, true), skin));
+  const nails = [4, 8, 12, 16, 20].map(() => part(new THREE.SphereGeometry(1, 8, 6), nail, wire));
+  const arm = part(new THREE.CylinderGeometry(1, 1.25, 1, 12), skin), cuff = part(new THREE.CylinderGeometry(1, 1.05, 1, 12), sleeve, wire);
+  // palm: a front and a back surface with some thickness between them
+  const palmGeo = new THREE.BufferGeometry();
+  palmGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(16 * 3), 3));
+  const index = [];
+  for (let i = 1; i < 7; i++) index.push(0, i, i + 1, 8, 8 + i + 1, 8 + i);
+  palmGeo.setIndex(index);
+  const palm = part(palmGeo, mat(color, { side: THREE.DoubleSide, emissive: color, emissiveIntensity: .12 }));
+  // hologram only: glowing dots on every joint and a wire shell
+  const extras = THICK.map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(.0035, 6, 4), dot); group.add(m); return m; });
+  const shell = THICK.map(() => { const m = new THREE.Mesh(new THREE.IcosahedronGeometry(1.12, 0), wire); group.add(m); return m; });
+  group.visible = false;
+  const h = { group, joints, bones, nails, arm, cuff, palm, parts, extras, shell, style: null };
+  setStyle(h, style || handStyle); if (!style) allHands.push(h);
+  return h;
+}
+function setStyle(h, style) {
+  h.style = style;
+  h.parts.forEach(m => m.material = m.userData[style === 'holo' ? 'holo' : 'solid']);
+  h.extras.forEach(m => m.visible = style === 'holo');
+  h.shell.forEach(m => m.visible = style === 'holo' && !fast);
+  h.nails.forEach(m => m.visible = !fast);
+}
+const side = new THREE.Vector3(), normal = new THREE.Vector3(), wristDir = new THREE.Vector3(), spot = new THREE.Vector3();
+function stretch(mesh, from, to, radius) {
+  tmp.subVectors(to, from);
+  const len = tmp.length() || 1e-4;
+  mesh.position.copy(from).addScaledVector(tmp, .5);
+  mesh.scale.set(radius, len, radius);
+  mesh.quaternion.setFromUnitVectors(UP, tmp.divideScalar(len));
+}
+function poseHand(h, pts) {
+  const size = THREE.MathUtils.clamp(pts[0].distanceTo(pts[9]), .06, .12);
+  pts.forEach((p, i) => {
+    const r = THICK[i] * size;
+    h.joints[i].position.copy(p); h.joints[i].scale.setScalar(r);
+    h.extras[i].position.copy(p); h.shell[i].position.copy(p); h.shell[i].scale.setScalar(r);
+  });
+  BONES.forEach(([a, b], i) => stretch(h.bones[i], pts[a], pts[b], THICK[a] * size));
+  // which way the palm faces
+  side.subVectors(pts[17], pts[5]); wristDir.subVectors(pts[9], pts[0]).normalize();
+  normal.crossVectors(side, wristDir).normalize();
+  if (normal.z < 0) normal.negate();
+  [4, 8, 12, 16, 20].forEach((tip, i) => {
+    const m = h.nails[i], r = THICK[tip] * size;
+    m.position.copy(pts[tip]).lerp(pts[tip - 1], .25).addScaledVector(normal, r * .82);
+    m.quaternion.setFromUnitVectors(UP, tmp.subVectors(pts[tip], pts[tip - 1]).normalize());
+    m.scale.set(r * .7, r * 1.15, r * .7);
+  });
+  spot.copy(pts[0]).addScaledVector(wristDir, -size * 1.5);
+  stretch(h.arm, spot, pts[0], size * .25);
+  wristDir.copy(spot).lerp(pts[0], -.7);
+  stretch(h.cuff, wristDir, spot, size * .34);
+  const pos = h.palm.geometry.attributes.position;
+  [0,1,5,9,13,17,0].forEach((j, i) => {
+    const t = THICK[j] * size * (j === 0 ? .6 : .75);
+    pos.setXYZ(i, pts[j].x + normal.x * t, pts[j].y + normal.y * t, pts[j].z + normal.z * t);
+    pos.setXYZ(8 + i, pts[j].x - normal.x * t, pts[j].y - normal.y * t, pts[j].z - normal.z * t);
+  });
+  // vertex 0 is the fan centre, the last outline point closes it
+  pos.setXYZ(7, pos.getX(1), pos.getY(1), pos.getZ(1)); pos.setXYZ(15, pos.getX(9), pos.getY(9), pos.getZ(9));
+  pos.needsUpdate = true;
+  h.palm.geometry.computeVertexNormals();
+}
+
+// Preview window: its own little scene with a spinning copy of the first hand
+const preview = new THREE.Scene();
+preview.background = new THREE.Color(0x071521);
+const grid = new THREE.GridHelper(.5, 12, 0x1fb6ff, 0x0d4a6b); grid.position.y = -.12; preview.add(grid);
+preview.add(new THREE.HemisphereLight(0xffffff, 0x223344, 2.5));
+const pCam = new THREE.PerspectiveCamera(40, 1, .01, 5);
+pCam.position.set(0, 0, .42);
+const pHand = makeHand(0x2ccfff, 'holo'), pivot = new THREE.Group();
+pivot.add(pHand.group); preview.add(pivot);
+
+const hands = [0, 1].map(i => ({
+  i, mesh: makeHand(i ? 0x6ab8ff : 0xffb48a),
+  pts: Array.from({ length: 21 }, () => new THREE.Vector3()), goal: null, speed: 0,
+  seen: 0, lost: 9, gun: null, ready: false, openTime: 0, grab: false, trigger: false, score: 0, wasGrab: false
+}));
+hands.forEach(h => camera.add(h.mesh.group));
+
+/* ---------- head tracking ---------- */
+// Gyroscope if the device has one (iPhones). Otherwise: tilt sensor for up/down
+// plus watching the camera picture move (Honor Pad X8a).
+let orient = null, hasGyro = false, yawFix = 0, dragYaw = 0, dragPitch = 0;
+let camYaw = 0, camPitch = 0, tilt = null, viewYaw = 0, viewPitch = 0;
+addEventListener('deviceorientation', e => { if (e.alpha !== null) orient = e; });
+addEventListener('devicemotion', e => {
+  if (e.rotationRate && e.rotationRate.alpha !== null) hasGyro = true;
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.z === null) return;
+  const p = Math.asin(THREE.MathUtils.clamp(-g.z / (Math.hypot(g.x, g.y, g.z) || 1), -1, 1));
+  tilt = tilt === null ? p : tilt + (p - tilt) * .12;
+});
+const zee = new THREE.Vector3(0, 0, 1), eu = new THREE.Euler(), q0 = new THREE.Quaternion();
+const q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), qYaw = new THREE.Quaternion(), qPitch = new THREE.Quaternion();
+const xAxis = new THREE.Vector3(1, 0, 0);
+const angle = () => screen.orientation?.angle ?? window.orientation ?? 0;
+function headUpdate() {
+  const extra = vrMode ? 0 : -.35;   // normal screen looks a bit down, toward the guns
+  if (hasGyro && orient) {
+    const d = THREE.MathUtils.degToRad;
+    eu.set(d(orient.beta), d(orient.alpha), -d(orient.gamma), 'YXZ');
+    camera.quaternion.setFromEuler(eu).multiply(q1).multiply(q0.setFromAxisAngle(zee, -d(angle())));
+    camera.quaternion.premultiply(qYaw.setFromAxisAngle(UP, yawFix + dragYaw));
+    camera.quaternion.multiply(qPitch.setFromAxisAngle(xAxis, extra + dragPitch));
+  } else {
+    const pitch = (tilt ?? camPitch) + extra + dragPitch;
+    viewYaw += (camYaw + yawFix + dragYaw - viewYaw) * .35;
+    viewPitch += (THREE.MathUtils.clamp(pitch, -1.35, 1.2) - viewPitch) * .25;
+    camera.quaternion.setFromEuler(eu.set(viewPitch, viewYaw, 0, 'YXZ'));
+  }
+}
+function recenter() {
+  yawFix = dragYaw = dragPitch = camYaw = camPitch = viewYaw = 0;
+  headUpdate();
+  if (hasGyro && orient) {
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    yawFix = Math.atan2(f.x, f.z) + Math.PI;
+  }
+}
+
+// Find how far the room moved between two tiny frames, ignoring the hands
+const W = 64, H = 48, small = document.createElement('canvas'); small.width = W; small.height = H;
+const sctx = small.getContext('2d', { willReadFrequently: true });
+let prev = null, skip = [];
+function cameraMotion() {
+  sctx.drawImage(video, 0, 0, W, H);
+  const d = sctx.getImageData(0, 0, W, H).data, cur = new Float32Array(W * H), use = [];
+  for (let i = 0; i < cur.length; i++) cur[i] = d[i * 4] * .3 + d[i * 4 + 1] * .6 + d[i * 4 + 2] * .1;
+  const old = prev; prev = cur;
+  if (!old) return;
+  for (let y = 8; y < H - 8; y += 2) for (let x = 8; x < W - 8; x += 2)
+    if (!skip.some(b => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3])) use.push(y * W + x);
+  if (use.length < 150) return;
+  const cost = (dx, dy) => {
+    let sum = 0; const off = dy * W + dx;
+    for (const i of use) sum += Math.abs(cur[i] - old[i - off]);
+    return sum / use.length;
+  };
+  let bx = 0, by = 0, best = cost(0, 0); const still = best;
+  for (let dy = -7; dy <= 7; dy++) for (let dx = -7; dx <= 7; dx++) {
+    const c = cost(dx, dy);
+    if (c < best) { best = c; bx = dx; by = dy; }
+  }
+  if (best > still * .92 || best > 25) return;   // nothing clearly moved
+  const fine = (l, r) => { const q = l - 2 * best + r; return q > 0 ? THREE.MathUtils.clamp((l - r) / (2 * q), -.5, .5) : 0; };
+  const sx = bx + fine(cost(bx - 1, by), cost(bx + 1, by));
+  const sy = by + fine(cost(bx, by - 1), cost(bx, by + 1));
+  const f = (W / 2) / Math.tan(THREE.MathUtils.degToRad(video.videoWidth >= video.videoHeight ? 33 : 26));
+  if (Math.abs(sx) > .2) camYaw += sx / f;
+  if (Math.abs(sy) > .2) camPitch = THREE.MathUtils.clamp(camPitch + sy / f * (facing === 'user' ? -1 : 1), -1, 1);
+}
+
+/* ---------- camera + AI ---------- */
+const video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
+let facing = 'environment', stream = null, landmarker = null, lastVideoTime = -1, running = false;
+let nextDetect = 0, errors = 0, makeAI;
+
+async function startCamera() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: { ideal: facing }, width: { ideal: fast ? 480 : 640 }, height: { ideal: fast ? 360 : 480 }, frameRate: { ideal: 30 } } });
+  video.srcObject = stream;
+  await video.play();
+  const real = stream.getVideoTracks()[0].getSettings().facingMode;
+  $('cam').classList.toggle('mirror', (real || facing) === 'user');
+  lastVideoTime = -1; prev = null; skip = [];
+}
+async function loadAI() {
+  if (landmarker) return;
+  const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  vision = await import(base + '/vision_bundle.mjs');
+  const files = await vision.FilesetResolver.forVisionTasks(base + '/wasm');
+  const make = delegate => vision.HandLandmarker.createFromOptions(files, {
+    baseOptions: { delegate, modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+    runningMode: 'VIDEO', numHands: handCount,
+    minHandDetectionConfidence: .55, minHandPresenceConfidence: .4, minTrackingConfidence: .35 });
+  makeAI = make;
+  try { landmarker = await make('GPU'); } catch { landmarker = await make('CPU'); }
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+// Extra filter on top of the AI: reject shapes that are not hand sized
+function looksLikeHand(w) {
+  const palm = dist(w[0], w[9]);
+  if (palm < .03 || palm > .2) return false;
+  return [5, 9, 13].every(i => { const gap = dist(w[i], w[i + 4]) / palm; return gap > .03 && gap < 1.1; });
+}
+const isCurled = (w, tip, pip, f = 1.08) => dist(w[tip], w[0]) < dist(w[pip], w[0]) * f;
+
+function track(dt) {
+  if (video.readyState < 2 || video.currentTime === lastVideoTime || performance.now() < nextDetect) return;
+  lastVideoTime = video.currentTime;
+  const t0 = performance.now();
+  if (!hasGyro) cameraMotion();
+  if (wizard !== null) { nextDetect = t0 + 33; return; }
+  if (joyOn) trackColors();
+  if (!landmarker) { nextDetect = t0 + 40; return; }
+  let res;
+  try { res = landmarker.detectForVideo(video, performance.now()); errors = 0; }
+  catch (e) {   // some phones fail on the graphics chip: fall back to the processor
+    if (++errors === 3) { landmarker = null; makeAI('CPU').then(l => landmarker = l); }
+    return;
+  }
+  // Leave room to draw: slower devices run the AI less often
+  const cost = performance.now() - t0;
+  aiMs = Math.round(cost);
+  nextDetect = t0 + Math.min(fast ? 160 : 100, Math.max(fast ? 66 : 33, cost * (fast ? 2.5 : 1.8)));
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (overlay.width !== vw) { overlay.width = vw; overlay.height = vh; }
+  if (!joyOn) octx.clearRect(0, 0, vw, vh);
+  const mirror = $('cam').classList.contains('mirror') ? -1 : 1;
+  const focal = (Math.max(vw, vh) / 2) / Math.tan(THREE.MathUtils.degToRad(33));
+
+  const found = [];
+  const joySkip = joyOn ? skip : [];
+  skip = res.landmarks.map(lm => {
+    const xs = lm.map(p => p.x * W), ys = lm.map(p => p.y * H);
+    return [Math.min(...xs) - 3, Math.min(...ys) - 3, Math.max(...xs) + 3, Math.max(...ys) + 3];
+  }).concat(joySkip);
+  res.landmarks.forEach((lm, k) => {
+    const w = res.worldLandmarks[k];
+    // strict only for brand new hands, so a tracked hand is not thrown away when it turns
+    if (!hands.some(h => h.seen > 3 && h.lost < 1) && !looksLikeHand(w)) return;
+    octx.strokeStyle = '#3f8'; octx.lineWidth = 3;
+    BONES.forEach(([a, b]) => { octx.beginPath(); octx.moveTo(lm[a].x * vw, lm[a].y * vh); octx.lineTo(lm[b].x * vw, lm[b].y * vh); octx.stroke(); });
+    // Depth from how big the palm looks in the picture
+    const px = [0, 5, 17], pairs = [[0,1],[0,2],[1,2]];
+    let pix = 0, real = 0;
+    pairs.forEach(([i, j]) => {
+      const a = px[i], b = px[j];
+      pix += Math.hypot((lm[a].x - lm[b].x) * vw, (lm[a].y - lm[b].y) * vh);
+      real += Math.hypot(w[a].x - w[b].x, w[a].y - w[b].y);
+    });
+    const depth = THREE.MathUtils.clamp(real * focal / Math.max(pix, 1), .22, .9);
+    const wx = mirror * (lm[0].x - .5) * vw / focal * depth;
+    const wy = -(lm[0].y - .5) * vh / focal * depth;
+    const pts = w.map(p => new THREE.Vector3(
+      wx + mirror * (p.x - w[0].x), wy - (p.y - w[0].y), -depth - (p.z - w[0].z)));
+    found.push({ pts, w, depth, score: res.handedness[k][0].score });
+  });
+
+  // Match detections to the hand slots that were closest last frame
+  // Closest pairs first, so two hands never swap guns
+  const pairs2 = [];
+  found.forEach(f => hands.forEach(h => pairs2.push({ f, h, d: h.seen ? h.pts[0].distanceTo(f.pts[0]) : 5 + h.i })));
+  pairs2.sort((a, b) => a.d - b.d);
+  const free = new Set(hands), used = new Set();
+  pairs2.forEach(({ f, h: best }) => {
+    if (used.has(f) || !free.has(best)) return;
+    used.add(f);
+    free.delete(best);
+    if (!best.seen) best.pts.forEach((p, i) => p.copy(f.pts[i]));
+    best.speed = best.goal ? best.goal[0].distanceTo(f.pts[0]) : 0;
+    // One camera guesses distance, so smooth that harder than left/right
+    best.depth = best.seen ? best.depth + (f.depth - best.depth) * .35 : f.depth;
+    spot.copy(f.pts[0]).multiplyScalar(best.depth / f.depth - 1);
+    f.pts.forEach(q => q.add(spot));
+    if (!best.seen) best.pts.forEach((q, i) => q.copy(f.pts[i]));
+    best.goal = f.pts;
+    best.seen++; best.lost = 0; best.score = f.score;
+    const curled = [isCurled(f.w, 12, 10), isCurled(f.w, 16, 14), isCurled(f.w, 20, 18)].filter(Boolean).length;
+    best.grab = [12, 16, 20].every(t => isCurled(f.w, t, t - 2, 1));
+    best.open = curled === 0 && !isCurled(f.w, 8, 6);
+    best.trigger = isCurled(f.w, 8, 6);
+  });
+}
+
+/* ---------- sound ---------- */
+let audio;
+function bang(low) {
+  if (!audio) return;
+  const n = audio.sampleRate * .15, buf = audio.createBuffer(1, n, audio.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 4);
+  const s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  s.buffer = buf; f.type = 'lowpass'; f.frequency.value = low ? 1800 : 3500; g.gain.value = .5;
+  s.connect(f).connect(g).connect(audio.destination); s.start();
+}
+
+/* ---------- shooting ---------- */
+let score = 0, message = 'Look down and grab a gun';
+const ray = new THREE.Raycaster(), tracers = [];
+const laser = new THREE.MeshBasicMaterial({ color: 0xff2222 });
+const dots = [0, 1].map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(.025, 8, 6), laser); scene.add(m); return m; });
+
+function fire(gun) {
+  const u = gun.userData;
+  if (u.cool > 0 || u.reload > 0) return;
+  if (gameMode === 'real') {
+    if (!u.chambered) { u.cool = .35; click(900); return; }
+    u.chambered = false;
+    if (u.mag && u.mag.ammo > 0) { u.mag.ammo--; u.chambered = true; }
+  } else u.ammo--;
+  u.cool = u.rate; u.kick = Math.min(u.kick + .35 * u.recoil, 1);
+  const origin = u.flash.getWorldPosition(new THREE.Vector3());
+  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(gun.quaternion);
+  dir.x += (Math.random() - .5) * u.spread; dir.y += (Math.random() - .5) * u.spread; dir.normalize();
+  ray.set(origin, dir);
+  const hit = ray.intersectObjects(gameMode === 'real' ? [town, ...enemies.filter(e => e.dead <= 0).map(e => e.g)] : [range], true)[0];
+  const end = hit ? hit.point : origin.clone().addScaledVector(dir, 40);
+  const t = hit?.object.userData.target;
+  if (gameMode === 'real' && hit) hitEnemy(hit);
+  if (t !== undefined && targets[t].down <= 0) { targets[t].down = 2.5; score += 10; }
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([origin, end]), new THREE.LineBasicMaterial({ color: 0xffe28a }));
+  scene.add(line); tracers.push({ line, life: .06 });
+  bang(u.type === 'AK');
+  navigator.vibrate?.(20);
+  if (gameMode !== 'real' && u.ammo <= 0) u.reload = 1.6;
+}
+
+const holdPos = new THREE.Vector3(), eye = new THREE.Vector3(), aim = new THREE.Vector3(), look = new THREE.Matrix4();
+const wanted = new THREE.Quaternion(), wrist = new THREE.Vector3();
+function orientGun(gun, pos, dir, dt = .016) {
+  // Mostly where your wrist points, helped by where your hand is on screen
+  eye.set(0, -.06, 0).applyQuaternion(camera.quaternion).add(camera.position);
+  aim.subVectors(pos, eye).normalize();
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  aim.lerp(fwd, .25).normalize();
+  if (dir) aim.lerp(wrist.copy(dir).applyQuaternion(camera.quaternion), .6).normalize();
+  wanted.setFromRotationMatrix(look.lookAt(new THREE.Vector3(), aim, UP));
+  if (gun.userData.fresh) { gun.quaternion.copy(wanted); gun.userData.fresh = false; }
+  else gun.quaternion.slerp(wanted, 1 - Math.exp(-dt * 14));
+  gun.position.copy(pos).addScaledVector(aim, -gun.userData.kick * .03);
+}
+
+// The gun closest to where you point (angle from your eyes)
+function gunAt(point, maxAngle, reach = 99) {
+  const dir = point.clone().sub(camera.position).normalize();
+  let best = null, ba = maxAngle;
+  guns.forEach(g => {
+    if (g.userData.owner || g.position.distanceTo(camera.position) > reach) return;
+    const a = dir.angleTo(g.position.clone().sub(camera.position).normalize());
+    if (a < ba) { ba = a; best = g; }
+  });
+  return best;
+}
+function give(owner, gun) {
+  gun.userData.owner = owner; owner.gun = gun; owner.ready = false; owner.openTime = 0; gun.userData.fresh = true;
+  message = gun.userData.type + ' picked up';
+}
+function release(owner) {
+  if (owner.gun) {
+    const g = owner.gun;
+    layDown(g);
+    if (gameMode === 'real') dropNear(g);
+  }
+  if (owner.mag) { dropNear(owner.mag.g); owner.mag = null; }
+  owner.gun = null; owner.openTime = 0;
+}
+// Turns a shaky hand signal into clean "grab" events: needs open hand first, then a held fist
+function gesture(a, dt, pad) {
+  if (pad) { a.pick = a.grab && !a.wasGrab; a.holding = a.grab; a.wasGrab = a.grab; return; }
+  if (a.grab) { a.fistT = (a.fistT || 0) + dt; a.freeT = 0; }
+  else { a.freeT = (a.freeT || 0) + dt; a.fistT = 0; if (a.freeT > .18) a.armed = true; }
+  a.holding = a.grab && a.fistT > .1;
+  a.pick = a.holding && a.armed;
+  if (a.pick) a.armed = false;
+}
+
+/* ---------- tap fallback (VR box button also taps) ---------- */
+const tapper = { gun: null, down: false };
+let lastX = 0, lastY = 0, moved = 0;
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => {
+  lastX = e.clientX; lastY = e.clientY; moved = 0; tapper.down = true;
+  if (!tapper.gun && gameMode === 'guns' && !joyOn && !hands.some(h => h.live)) { const g = gunAt(new THREE.Vector3(0, 0, -1).applyMatrix4(camera.matrixWorld), .6); if (g) { give(tapper, g); tapper.down = false; } }
+});
+el.addEventListener('pointermove', e => {
+  if (!tapper.down) return;
+  moved += Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY);
+  if (!vrMode) { dragYaw += (e.clientX - lastX) * .005; dragPitch = THREE.MathUtils.clamp(dragPitch + (e.clientY - lastY) * .005, -1.3, 1); }
+  lastX = e.clientX; lastY = e.clientY;
+});
+['pointerup', 'pointercancel'].forEach(n => el.addEventListener(n, () => tapper.down = false));
+
+/* ---------- Joy-Cons ---------- */
+// Buttons come from the Gamepad API. Position comes from the camera seeing each Joy-Con's color.
+let gameMode = 'guns', joyOn = false, wizard = null;
+const store = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+let binds = store.get('joybinds') || {};
+let colors = store.get('joycolors') || [{ h: 195, s: .8 }, { h: 355, s: .8 }];
+function pressedButtons() {
+  const set = new Set(), sticks = [];
+  for (const g of navigator.getGamepads?.() || []) {
+    if (!g) continue;
+    g.buttons.forEach((b, i) => { if (b.pressed || b.value > .5) set.add(g.id + '#' + i); });
+    for (let i = 0; i + 1 < g.axes.length; i += 2) sticks.push([g.axes[i], g.axes[i + 1]]);
+  }
+  return { set, sticks };
+}
+let buttons = { set: new Set(), sticks: [] };
+const isDown = (name, fallback) => binds[name] ? buttons.set.has(binds[name]) : [...buttons.set].some(k => k.endsWith('#' + fallback));
+
+const pads = [0, 1].map(i => {
+  const g = new THREE.Group(), body = mat(i ? 0xff3c3c : 0x00bfe0, { emissive: i ? 0x661111 : 0x004455 });
+  const black = mat(0x1d1f22), grey = mat(0x55595e), white = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  // rounded outer edge, straight rail edge
+  const o = i ? 1 : -1, shape = new THREE.Shape();
+  shape.moveTo(-.018 * o, -.051); shape.lineTo(.002 * o, -.051);
+  shape.quadraticCurveTo(.018 * o, -.051, .018 * o, -.032); shape.lineTo(.018 * o, .032);
+  shape.quadraticCurveTo(.018 * o, .051, .002 * o, .051); shape.lineTo(-.018 * o, .051);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: .022, bevelThickness: .003, bevelSize: .002, bevelSegments: 2, curveSegments: 8 });
+  geo.translate(0, 0, -.011); g.add(new THREE.Mesh(geo, body));
+  box(g, .004, .096, .014, grey, -.02 * o, 0, 0);
+  const round = (r, h, m, x, y, z) => { const c = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 14), m); c.rotation.x = Math.PI / 2; c.position.set(x, y, z); g.add(c); };
+  const stickY = i ? -.008 : .025, keysY = i ? .027 : -.018;
+  round(.0095, .006, grey, 0, stickY, .016); round(.0055, .012, black, 0, stickY, .02); round(.0085, .004, black, 0, stickY, .027);
+  [[0,.009],[0,-.009],[.009,0],[-.009,0]].forEach(([x,y]) => round(.0042, .005, black, x, keysY + y, .016));
+  box(g, .009, .0025, .003, white, -.006 * o, .041, .015);
+  if (i) box(g, .0025, .009, .003, white, -.006 * o, .041, .015);
+  round(.004, .004, grey, 0, i ? -.036 : -.04, .015);
+  box(g, .024, .007, .016, black, 0, .054, -.004);                   // shoulder button
+  box(g, .022, .016, .008, black, 0, .042, -.017);                   // trigger
+  g.visible = false; camera.add(g);
+  return { i, model: g, local: new THREE.Vector3(i ? .17 : -.17, -.18, -.42), goal: null, lost: 9, blobLost: 9, src: 'none', dir: null, turn: new THREE.Quaternion(), gun: null, ready: false,
+    openTime: 0, grab: false, trigger: false, open: false, wasGrab: false, live: false };
+});
+
+const CW = 160, CH = 120, blobCanvas = document.createElement('canvas'); blobCanvas.width = CW; blobCanvas.height = CH;
+const bctx = blobCanvas.getContext('2d', { willReadFrequently: true });
+function hsv(r, g, b) {
+  const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+  let h = 0;
+  if (d) h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, max ? d / max : 0, max / 255];
+}
+// Biggest connected patch of one color, so small specks in the room are ignored
+function findBlob(px, color) {
+  const mask = new Uint8Array(CW * CH), minS = Math.max(.4, color.s * .65);
+  for (let i = 0; i < mask.length; i++) {
+    const [h, s2, v] = hsv(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
+    const dh = Math.abs(h - color.h);
+    mask[i] = Math.min(dh, 360 - dh) < 14 && s2 > minS && v > .25 ? 1 : 0;
+  }
+  let best = null;
+  const stack = [];
+  for (let start = 0; start < mask.length; start++) {
+    if (!mask[start]) continue;
+    let n = 0, sx = 0, sy = 0;
+    stack.push(start); mask[start] = 0;
+    while (stack.length) {
+      const i = stack.pop(), x = i % CW, y = (i / CW) | 0;
+      n++; sx += x; sy += y;
+      for (const j of [x > 0 ? i - 1 : -1, x < CW - 1 ? i + 1 : -1, i - CW, i + CW])
+        if (j >= 0 && j < mask.length && mask[j]) { mask[j] = 0; stack.push(j); }
+    }
+    if (n >= 25 && (!best || n > best.n)) best = { n, x: sx / n, y: sy / n };
+  }
+  return best;
+}
+function trackColors() {
+  bctx.drawImage(video, 0, 0, CW, CH);
+  const px = bctx.getImageData(0, 0, CW, CH).data;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (overlay.width !== vw) { overlay.width = vw; overlay.height = vh; }
+  octx.clearRect(0, 0, vw, vh);
+  const mirror = $('cam').classList.contains('mirror') ? -1 : 1;
+  const aspect = vw / vh;
+  // focal length measured in widths of the small picture
+  const f = (Math.max(vw, vh) / 2) / Math.tan(THREE.MathUtils.degToRad(33)) / vw * CW;
+  const fy = f * (CH / CW) * aspect;
+  skip = [];
+  pads.forEach((p, i) => {
+    const b = findBlob(px, colors[i]);
+    if (!b) return;
+    const depth = THREE.MathUtils.clamp(Math.sqrt(.0022 * f * fy / b.n), .22, .9);
+    p.goal = new THREE.Vector3(mirror * (b.x - CW / 2) / f * depth, -(b.y - CH / 2) / fy * depth, -depth);
+    p.blobLost = 0;
+    const r = Math.sqrt(b.n) * .7;
+    skip.push([(b.x - r) * W / CW, (b.y - r) * H / CH, (b.x + r) * W / CW, (b.y + r) * H / CH]);
+    octx.strokeStyle = i ? '#f44' : '#0cf'; octx.lineWidth = 5;
+    octx.strokeRect((b.x - r) / CW * vw, (b.y - r) / CH * vh, 2 * r / CW * vw, 2 * r / CH * vh);
+  });
+}
+// Which hand is holding which Joy-Con
+function pickHands() {
+  const free = new Set(hands.filter(h => h.live)), picked = [null, null];
+  pads.forEach((p, i) => {   // first: the hand right next to the color we can see
+    if (p.blobLost > .3 || !p.goal) return;
+    let bd = .2;
+    free.forEach(h => { const d = h.local.distanceTo(p.goal); if (d < bd) { bd = d; picked[i] = h; } });
+    free.delete(picked[i]);
+  });
+  const rest = [...free].sort((a, b) => a.local.x - b.local.x);
+  if (rest.length === 2 && !picked[0] && !picked[1]) return rest;   // left hand, right hand
+  rest.forEach(h => {
+    const first = h.local.x < 0 ? 0 : 1, i = picked[first] ? 1 - first : first;
+    picked[i] ||= h;
+  });
+  return picked;
+}
+const vx = new THREE.Vector3(), vy = new THREE.Vector3(), vz = new THREE.Vector3(), basis = new THREE.Matrix4(), goalTurn = new THREE.Quaternion();
+function updatePads(dt) {
+  const picked = joyOn ? pickHands() : [null, null];
+  pads.forEach((p, i) => {
+    p.lost += dt; p.blobLost += dt; p.live = joyOn; p.model.visible = joyOn;
+    if (!joyOn) return;
+    const side = i ? 'R' : 'L';
+    p.grab = isDown(side + 'grip', i ? 5 : 4);
+    p.trigger = isDown(side + 'trig', i ? 7 : 6);
+    const h = picked[i], src = h ? 'hand' : p.blobLost < .4 && p.goal ? 'color' : 'none';
+    const changed = src !== p.src;
+    if (changed) p.prev = null;   // no sudden jump in gtag
+    p.src = src;
+    const target = src === 'hand' ? h.local : src === 'color' ? p.goal : tmp.set(i ? .17 : -.17, -.18, -.42);
+    if (src !== 'none') p.lost = 0;
+    p.local.lerp(target, changed && src !== 'none' ? 1 : 1 - Math.exp(-dt * (src === 'none' ? 4 : 22)));
+    if (h) {   // turn with your wrist
+      vy.subVectors(h.pts[9], h.pts[0]).normalize();
+      vx.subVectors(h.pts[i ? 17 : 5], h.pts[i ? 5 : 17]);
+      vx.addScaledVector(vy, -vx.dot(vy)).normalize();
+      vz.crossVectors(vx, vy);
+      goalTurn.setFromRotationMatrix(basis.makeBasis(vx, vy, vz));
+      p.turn.slerp(goalTurn, 1 - Math.exp(-dt * 16));
+      p.dir = (p.dir || new THREE.Vector3()).subVectors(h.pts[5], h.pts[0]).normalize();
+    } else {
+      p.turn.slerp(goalTurn.setFromEuler(eu.set(-.5, 0, i ? .15 : -.15)), Math.min(1, dt * 3));
+      p.dir = null;
+    }
+    p.model.quaternion.copy(p.turn);
+    p.model.position.copy(p.local);
+    if (h) p.model.position.addScaledVector(vz, -.022);   // sits in the palm
+  });
+}
+
+// Setup steps: press each button while holding that Joy-Con in the orange square
+const STEPS = [['Ltrig', 'LEFT Joy-Con in the square, then press its ZL (trigger)', 0], ['Lgrip', 'LEFT: now press the button you want for GRAB (L)', -1],
+  ['Rtrig', 'RIGHT Joy-Con in the square, then press its ZR (trigger)', 1], ['Rgrip', 'RIGHT: now press the button you want for GRAB (R)', -1]];
+let held = new Set();
+function showStep() {
+  if (wizard >= STEPS.length) return endWizard('Joy-Cons saved');
+  $('wtext').textContent = STEPS[wizard][1] + '. No reaction? Pair them in Bluetooth settings first.';
+}
+function wizardTick() {
+  const fresh = [...buttons.set].find(k => !held.has(k));
+  held = buttons.set;
+  if (!fresh) return;
+  const [name, , side] = STEPS[wizard];
+  binds[name] = fresh; store.set('joybinds', binds);
+  if (side >= 0 && video.videoWidth) {
+    bctx.drawImage(video, 0, 0, CW, CH);
+    const d = bctx.getImageData(CW / 2 - 4, CH / 2 - 4, 8, 8).data;
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+    const [h, s2] = hsv(r / 64, g / 64, b / 64);
+    if (s2 > .4) { colors[side] = { h, s: s2 }; store.set('joycolors', colors); }   // grey is not trackable
+  }
+  wizard++; showStep();
+}
+function endWizard(text) {
+  wizard = null; message = text; document.body.classList.remove('wizard'); $('exit').click();
+  joyOn = true; $('joy').textContent = 'Joy-Cons: ON'; $('err').textContent = text;
+}
+
+/* ---------- gtag mode ---------- */
+const arena = new THREE.Group(); scene.add(arena); arena.visible = false;
+const solids = [];
+function solid(x, y, z, w, h, d, color) {
+  const mesh = box(arena, w, h, d, mat(color), x, y, z);
+  solids.push({ min: [x - w / 2, y - h / 2, z - d / 2], max: [x + w / 2, y + h / 2, z + d / 2] });
+  return mesh;
+}
+const dress = (mesh, base, draw, rx, ry) => mesh.material = textured(texture(base, draw, rx, ry));
+dress(solid(0, -.5, 0, 30, 1, 30, 0x4d8f3a), '#4d8f3a', speckle(['#3f7a2f', '#5da046', '#478534']), 14, 14);
+[[-15, 0, 1, 30], [15, 0, 1, 30], [0, -15, 30, 1], [0, 15, 30, 1]].forEach(([x, z, w, d]) => dress(solid(x, 2.5, z, w, 5, d, 0x6b6f75), '#6b7076', bricks, 12, 2));
+[[-7,-6],[6,-8],[-9,7],[8,6],[0,-11],[-2,8]].forEach(([x, z]) => {
+  solid(x, 2, z, .9, 4, .9, 0x7a4e2a).visible = false;   // square for bumping, round to look at
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.52, .66, 4, 11), textured(texture('#7a4e2a', planks, 3, 2)));
+  trunk.position.set(x, 2, z); arena.add(trunk);
+  [[0,4.7,0,1.5,0x2f6b2a],[.9,4.3,.4,1,0x3a7d32],[-.8,4.4,-.5,1.1,0x2a5f26],[.1,5.5,-.2,.9,0x46903a]].forEach(([dx,y,dz,r,c]) => {
+    const leaves = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), mat(c, { flatShading: true }));
+    leaves.position.set(x + dx, y, z + dz); arena.add(leaves);
+  });
+});
+[[-4,.4,-2,2,.8,2],[4,.7,0,2.5,1.4,2.5],[7,1.1,-2,2,2.2,2],[-6,.5,2,3,1,1.5],[2,.3,5,1.5,.6,1.5],[0,.6,-5,4,1.2,1]].forEach(r => dress(solid(...r, 0x8c8c94), '#8c8c94', speckle(['#777780', '#a3a3ab', '#66666e']), 2, 2));
+
+const me = { pos: new THREE.Vector3(), vel: new THREE.Vector3(), ground: true, it: false, coyote: 0 };
+function move(body, dt, radius, height, list = solids) {
+  body.ground = false;
+  for (const axis of [0, 2, 1]) {
+    const key = 'xyz'[axis], step = body.vel[key] * dt;
+    body.pos[key] += step;
+    for (const b of list) {
+      const p = body.pos;
+      if (p.x + radius <= b.min[0] || p.x - radius >= b.max[0] || p.z + radius <= b.min[2] || p.z - radius >= b.max[2] ||
+          p.y + height <= b.min[1] || p.y >= b.max[1] - 1e-4) continue;
+      const low = axis === 1 ? height : radius, high = axis === 1 ? 0 : radius;
+      p[key] = step > 0 ? b.min[axis] - low : b.max[axis] + high;
+      if (axis === 1 && step <= 0) body.ground = true;
+      body.vel[key] = 0;
+    }
+  }
+}
+const bots = [0, 1, 2, 3].map(() => {
+  const g = new THREE.Group(), fur = mat(0x4a6fd0).clone(), skin = mat(0xc9a27e), black = mat(0x141414);
+  const ball = (r, m, x, y, z, sx = 1, sy = 1, sz = 1, to = g) => { const b = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 9), m); b.position.set(x, y, z); b.scale.set(sx, sy, sz); to.add(b); return b; };
+  const limb = (r, len, m, x, y, z, to = g) => { const b = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 3, 9), m); b.position.set(x, y, z); to.add(b); };
+  ball(.34, fur, 0, .76, 0, 1.2, 1.05, .9); ball(.26, fur, 0, .48, -.02);        // chest, hips
+  ball(.22, skin, 0, .7, .2, 1, 1.15, .55);                                        // belly
+  ball(.23, fur, 0, 1.17, .06); ball(.15, skin, 0, 1.13, .2, 1.05, 1, .75);       // head, face
+  ball(.09, skin, 0, 1.07, .29, 1.25, .85, .8); ball(.12, fur, 0, 1.23, .2, 1.35, .35, .7);
+  for (const x of [-1, 1]) {
+    ball(.03, black, x * .06, 1.17, .31); ball(.012, black, x * .025, 1.09, .365); ball(.06, skin, x * .23, 1.19, .03, .5, 1, 1);
+    limb(.1, .2, fur, x * .19, .24, 0); ball(.11, skin, x * .2, .08, .07, 1, .65, 1.35);
+  }
+  box(g, .08, .012, .02, black, 0, 1.04, .355);
+  const arms = [-1, 1].map(x => {
+    const arm = new THREE.Group(); arm.position.set(x * .4, .94, .03); g.add(arm);   // swings from the shoulder
+    ball(.14, fur, 0, 0, 0, 1, 1, 1, arm); limb(.095, .46, fur, x * .05, -.3, 0, arm); ball(.11, skin, x * .06, -.66, .03, 1, .8, 1.2, arm);
+    merge(arm);
+    return arm;
+  });
+  merge(g);
+  arena.add(g);
+  return { g, fur, arms, pos: new THREE.Vector3(), vel: new THREE.Vector3(), ground: true, it: false };
+});
+merge(arena);
+let grace = 4, survived = 0, over = 0;
+function newRound() {
+  me.pos.set(0, 0, 2); me.vel.set(0, 0, 0); me.it = false; grace = 4; survived = 0; over = 0;
+  bots.forEach((b, i) => { b.pos.set([-11, 11, -11, 11][i], 0, [-11, -11, 11, 11][i]); b.vel.set(0, 0, 0); b.it = i === 0; });
+  message = 'Grab, pull back, let go. Run from the ORANGE one!';
+}
+const want = new THREE.Vector3(), swing = new THREE.Vector3();
+function updateGtag(dt, actors) {
+  // Fist (or grip button) holds the world: move your hand and your body goes the other way
+  want.set(0, 0, 0);
+  let gripping = 0;
+  const near = me.coyote > 0 || solids.slice(1).some(b => me.pos.x > b.min[0] - .9 && me.pos.x < b.max[0] + .9 &&
+    me.pos.z > b.min[2] - .9 && me.pos.z < b.max[2] + .9 && me.pos.y < b.max[1] + .3);
+  actors.forEach(a => {
+    const on = a.live && a.grab && near;
+    if (on && a.prev) {
+      swing.subVectors(a.local, a.prev); swing.z *= .6;
+      if (swing.length() < .003) swing.set(0, 0, 0);
+      swing.clampLength(0, .12).applyQuaternion(camera.quaternion);
+      want.addScaledVector(swing, -7 / Math.max(dt, .016)); gripping++;
+    }
+    a.prev = on ? (a.prev || new THREE.Vector3()).copy(a.local) : null;
+  });
+  if (gripping) {
+    want.divideScalar(gripping).clampLength(0, 9);
+    me.vel.lerp(want, .3);
+  } else {
+    me.vel.y -= 9 * dt;
+    if (me.ground) me.vel.x *= Math.pow(.08, dt), me.vel.z *= Math.pow(.08, dt);
+  }
+  // Joy-Con stick, or hold a finger on the screen, to walk
+  let [sx, sy] = buttons.sticks.find(([x, y]) => Math.hypot(x, y) > .25) || [0, 0];
+  if (tapper.down && !vrMode && moved < 12) sy = -1;
+  if (sx || sy) {
+    swing.set(sx, 0, sy).applyAxisAngle(UP, new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y).multiplyScalar(3.2);
+    me.vel.x = swing.x; me.vel.z = swing.z;
+  }
+  move(me, dt, .3, 1.5);
+  me.coyote = me.ground ? .35 : me.coyote - dt;
+  if (me.pos.y < -5) newRound();   // climbed over the wall
+
+  grace -= dt;
+  const everyone = [me, ...bots];
+  if (over > 0) { if ((over -= dt) <= 0) newRound(); }
+  else if (!me.it && grace <= 0) survived += dt;
+  bots.forEach((b, i) => {
+    const enemies = everyone.filter(o => o !== b && o.it !== b.it);
+    enemies.sort((x, y) => x.pos.distanceToSquared(b.pos) - y.pos.distanceToSquared(b.pos));
+    const e = enemies[0];
+    let dx = 0, dz = 0;
+    if (e && !(b.it && grace > 0)) {
+      dx = e.pos.x - b.pos.x; dz = e.pos.z - b.pos.z;
+      if (!b.it) {   // run away, curving back toward the middle near the walls
+        dx = -dx - b.pos.x * Math.abs(b.pos.x) / 40; dz = -dz - b.pos.z * Math.abs(b.pos.z) / 40;
+      }
+    }
+    const len = Math.hypot(dx, dz) || 1, speed = b.it ? 2.6 : 2.3;
+    b.vel.x = dx / len * speed; b.vel.z = dz / len * speed; b.vel.y -= 9 * dt;
+    const bx = b.pos.x, bz = b.pos.z;
+    move(b, dt, .35, 1.35);
+    if (b.ground && (dx || dz) && Math.hypot(b.pos.x - bx, b.pos.z - bz) < speed * dt * .4) b.vel.y = 4.5;   // blocked: hop
+    b.g.position.copy(b.pos);
+    if (dx || dz) b.g.rotation.y = Math.atan2(dx, dz);
+    b.arms.forEach((a, k) => a.rotation.x = Math.sin(performance.now() / 120 + k * 3.14 + i) * .7);
+    b.fur.color.setHex(b.it ? 0xff6a1a : 0x4a6fd0);
+  });
+  if (grace <= 0 && over <= 0) {
+    everyone.filter(o => o.it).forEach(t => everyone.forEach(o => {
+      if (o.it || t.pos.distanceTo(o.pos) > 1) return;
+      o.it = true; bang(true); navigator.vibrate?.(150);
+      message = o === me ? 'TAGGED! Now catch the blue ones' : t === me ? 'You tagged one!' : message;
+    }));
+    if (everyone.every(o => o.it)) { over = 4; message = 'Round over! You lasted ' + Math.round(survived) + 's'; }
+  }
+  camera.position.set(me.pos.x, me.pos.y + 1.4, me.pos.z);
+}
+function click(freq) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = 'square'; o.frequency.value = freq; g.gain.setValueAtTime(.15, audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .06);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + .07);
+}
+const town = new THREE.Group(); scene.add(town); town.visible = false;
+const townSolids = [];
+function wall(x, y, z, w, h, d, material) {
+  box(town, w, h, d, material, x, y, z);
+  townSolids.push({ min: [x - w / 2, y - h / 2, z - d / 2], max: [x + w / 2, y + h / 2, z + d / 2] });
+}
+wall(0, -.5, 0, 44, 1, 44, textured(texture('#8b8478', speckle(['#7a7368', '#989084', '#6f685e']), 20, 20)));
+const concrete = textured(texture('#8d9095', bricks, 6, 2)), crate = textured(texture('#8a6535', planks, 1, 1));
+[[-22,0,1,44],[22,0,1,44],[0,-22,44,1],[0,22,44,1]].forEach(([x,z,w,d]) => wall(x, 2, z, w, 4, d, concrete));
+[[-11,-9,5,4],[10,-11,6,4],[-12,9,4,6],[12,8,5,5]].forEach(([x,z,w,d]) => {
+  wall(x, 1.8, z, w, 3.6, d, concrete);
+  box(town, w + .3, .2, d + .3, mat(0x5b3b32), x, 3.7, z);
+  for (const k of [-1, 1]) box(town, .8, .9, .05, mat(0x1c2a38), x + k * w / 4, 1.8, z + (z < 0 ? d / 2 + .03 : -d / 2 - .03));
+});
+[[-3,-6,1.2],[4,-7,1],[0,-12,1.4],[-7,1,1],[6,2,1.2],[-2,8,1],[8,-3,.8]].forEach(([x,z,a]) => wall(x, a / 2, z, a * 1.4, a, a, crate));
+box(town, 2.4, .04, .9, mat(0x3f4a33), 1.6, .02, -1.6);   // ammo mat
+merge(town);
+
+const enemies = [0, 1, 2, 3, 4, 5].map(i => {
+  const g = new THREE.Group(), shirt = mat([0x6b6f45, 0x7a6a4a, 0x4f5a66][i % 3]), pants = mat(0x3c3f33), skin = mat([0xd9a679, 0x9c6b48, 0xf0c29c][i % 3]), gear = mat(0x25281f);
+  const cap = (r, len, m, x, y, z, to = g) => { const b = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 3, 8), m); b.position.set(x, y, z); to.add(b); return b; };
+  const ball = (r, m, x, y, z) => { const b = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), m); b.position.set(x, y, z); g.add(b); };
+  cap(.19, .34, shirt, 0, 1.17, 0).scale.z = .7; box(g, .36, .34, .3, gear, 0, 1.2, 0); box(g, .34, .09, .24, gear, 0, .9, 0);
+  ball(.12, skin, 0, 1.63, 0); ball(.14, gear, 0, 1.69, -.01); ball(.016, gear, -.045, 1.64, .115); ball(.016, gear, .045, 1.64, .115);
+  cap(.05, .05, skin, 0, 1.49, 0);
+  for (const x of [-1, 1]) {   // arms reaching forward to the rifle
+    cap(.062, .24, shirt, x * .25, 1.27, .05).rotation.x = -.5;
+    cap(.05, .24, skin, x * .15, 1.14, .23).rotation.set(-1.4, x * .5, 0);
+  }
+  box(g, .05, .09, .62, mat(0x141414), .02, 1.15, .42); box(g, .04, .14, .07, mat(0x141414), .02, 1.05, .38);
+  const legs = [-1, 1].map(x => {
+    const leg = new THREE.Group(); leg.position.set(x * .11, .86, 0); g.add(leg);
+    cap(.085, .6, pants, 0, -.39, 0, leg); box(leg, .14, .1, .27, gear, 0, -.81, .05); merge(leg); return leg;
+  });
+  merge(g); g.userData.enemy = i; town.parent.add(g); g.visible = false;
+  return { g, legs, pos: new THREE.Vector3(), vel: new THREE.Vector3(), goal: new THREE.Vector3(), dead: 0, hp: 2, wait: 3, ground: true };
+});
+let health = 100, kills = 0, hurt = 0;
+function spawnEnemy(e) {
+  for (let t = 0; t < 20; t++) {
+    e.pos.set((Math.random() - .5) * 36, 0, -5 - Math.random() * 14);
+    if (e.pos.distanceTo(me.pos) > 9 && !townSolids.slice(1).some(b => e.pos.x > b.min[0] - .5 && e.pos.x < b.max[0] + .5 && e.pos.z > b.min[2] - .5 && e.pos.z < b.max[2] + .5)) break;
+  }
+  e.goal.copy(e.pos); e.hp = 2; e.dead = 0; e.wait = 3 + Math.random() * 3; e.g.rotation.set(0, 0, 0);
+}
+function hitEnemy(hit) {
+  let o = hit.object;
+  while (o && o.userData.enemy === undefined) o = o.parent;
+  if (!o) return;
+  const e = enemies[o.userData.enemy];
+  if (e.dead > 0) return;
+  const head = hit.point.y - e.pos.y > 1.5;
+  e.hp -= head ? 2 : 1; click(head ? 1800 : 1200);
+  if (e.hp <= 0) { e.dead = 6; kills++; message = head ? 'Headshot!' : 'Enemy down'; }
+}
+
+// Magazines lying around
+const mags = [];
+for (let i = 0; i < 10; i++) {
+  const type = i % 2 ? 'M16' : 'AK', g = new THREE.Group(), model = makeMag(type);
+  model.position.set(0, .06, type === 'AK' ? .18 : .085); g.add(model); g.scale.setScalar(1.15);
+  g.visible = false; scene.add(g);
+  const home = new THREE.Vector3(.7 + (i % 5) * .45, .06, i < 5 ? -1.45 : -1.8);
+  mags.push({ type, g, home, ammo: 30, state: 'floor', timer: 0 });
+}
+const resetMag = m => { m.state = 'floor'; m.ammo = 30; m.g.visible = gameMode === 'real'; m.g.position.copy(m.home); m.g.rotation.set(0, 0, Math.PI / 2); };
+const facingDir = () => tmp.set(0, 0, -1).applyAxisAngle(UP, new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y);
+function dropNear(object) {
+  object.position.copy(me.pos).addScaledVector(facingDir(), 1);
+  object.position.y = me.pos.y + .06;
+  object.rotation.set(0, Math.random() * 3, Math.PI / 2);
+}
+
+// Walking: steps are felt by the motion sensor, you go where you look
+let stepBase = 9.8, stepReady = true, lastStep = 0, walkTime = 0, walkHeld = false;
+addEventListener('devicemotion', e => {
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x === null || gameMode !== 'real') return;
+  const m = Math.hypot(g.x, g.y, g.z), now = performance.now();
+  stepBase += (m - stepBase) * .05;
+  if (m - stepBase < 0) stepReady = true;
+  if (stepReady && m - stepBase > 1.3 && now - lastStep > 330) {
+    if (now - lastStep < 1200) walkTime = .65;   // two steps in a row, so one bump does nothing
+    lastStep = now; stepReady = false;
+  }
+});
+
+// Angle between two places as seen from your eyes (depth from one camera is too shaky to use)
+const va = new THREE.Vector3(), vb = new THREE.Vector3();
+const seenAngle = (p, q) => va.subVectors(p, camera.position).angleTo(vb.subVectors(q, camera.position));
+function updateReal(dt, actors) {
+  // body
+  walkTime -= dt;
+  let [sx, sy] = buttons.sticks.find(([x, y]) => Math.hypot(x, y) > .25) || [0, 0];
+  if (!sx && !sy && (walkTime > 0 || walkHeld)) sy = -1;
+  va.set(sx, 0, sy).applyAxisAngle(UP, new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y).multiplyScalar(2);
+  me.vel.set(va.x, me.vel.y - 9 * dt, va.z);
+  move(me, dt, .3, 1.7, townSolids);
+  camera.position.set(me.pos.x, me.pos.y + 1.6, me.pos.z);
+
+  actors.forEach(a => {
+    if (!a.live) return;
+    if (a.gun) {
+      const u = a.gun.userData;
+      a.openTime = !joyOn && a.open ? a.openTime + dt : 0;
+      if (a.openTime > 1.2 || (joyOn && a.pick)) { release(a); return; }
+      orientGun(a.gun, a.world, a.dir, dt);
+      if (!a.trigger) a.ready = true;
+      else if (a.ready) { fire(a.gun); if (u.type && !u.chambered) a.ready = false; }
+      return;
+    }
+    const holder = actors.find(o => o !== a && o.gun);
+    const gun = holder?.gun, u = gun?.userData;
+    if (a.mag) {   // carrying a magazine: bring it to the gun
+      a.mag.g.position.copy(a.world);
+      if (gun) a.mag.g.quaternion.copy(gun.quaternion);
+      if (gun && u.type === a.mag.type && (!u.mag || u.mag.ammo === 0) && seenAngle(a.world, gun.localToWorld(vb.set(0, -.04, -.14)).clone()) < .3) {
+        u.mag = a.mag; a.mag.state = 'gun'; a.mag.g.visible = false; a.mag = null; a.armed = false; click(500);
+        message = u.chambered ? 'Magazine in' : 'Magazine in. Now pull the handle back';
+        return;
+      }
+      a.openTime = !joyOn && a.open ? a.openTime + dt : 0;
+      if (a.openTime > .8 || (joyOn && a.pick)) release(a);
+      return;
+    }
+    if (a.racking) {   // pulling the charging handle
+      if (!a.holding || !gun) a.racking = null;
+      else if (a.local.z - a.racking.z > .045 || a.racking.y - a.local.y > .06) {
+        a.racking = null; click(350); setTimeout(() => click(600), 110);
+        if (u.mag.ammo > 0) { u.mag.ammo--; u.chambered = true; holder.ready = false; message = 'Loaded. Fire!'; }
+      }
+      return;
+    }
+    if (!a.pick) return;
+    if (gun && seenAngle(a.world, gun.localToWorld(vb.set(0, .02, -.1)).clone()) < .32) {
+      if (u.mag && u.mag.ammo === 0) {   // pull the empty magazine out
+        u.mag.state = 'empty'; u.mag.timer = 3; u.mag.g.visible = true; dropNear(u.mag.g); u.mag = null; click(250);
+        message = 'Empty mag out. Grab a full one';
+      } else if (u.mag && !u.chambered) a.racking = { y: a.local.y, z: a.local.z };
+      return;
+    }
+    // otherwise grab whatever you point at on the floor
+    let best = null, ba = .3;
+    [...guns.filter(x => !x.userData.owner).map(x => ({ gun: x, pos: x.position })),
+     ...mags.filter(m => m.state === 'floor').map(m => ({ mag: m, pos: m.g.position }))].forEach(c => {
+      const angle = seenAngle(a.world, c.pos);
+      if (angle < ba && c.pos.distanceTo(camera.position) < 3.5) { ba = angle; best = c; }
+    });
+    if (best?.gun) give(a, best.gun);
+    else if (best) { a.mag = best.mag; best.mag.state = 'hand'; message = best.mag.type + ' magazine'; click(700); }
+  });
+
+  guns.forEach(g => g.userData.magModel.visible = !!g.userData.mag);
+  mags.forEach(m => {   // empty ones vanish and a full one returns to the mat
+    if (m.state === 'empty' && (m.timer -= dt) <= 0) resetMag(m);
+  });
+
+  // people
+  hurt -= dt;
+  if (hurt < -4) health = Math.min(100, health + 8 * dt);
+  const chest = camera.position.clone(); chest.y -= .25;
+  enemies.forEach((e, i) => {
+    if (e.dead > 0) {
+      e.g.rotation.x += (-1.55 - e.g.rotation.x) * Math.min(1, dt * 7);
+      e.g.position.set(e.pos.x, .12, e.pos.z);
+      if ((e.dead -= dt) <= 0) spawnEnemy(e);
+      return;
+    }
+    let dx = e.goal.x - e.pos.x, dz = e.goal.z - e.pos.z;
+    const walking = Math.hypot(dx, dz) > .4;
+    if (!walking && Math.random() < dt * .5) e.goal.set(THREE.MathUtils.clamp(e.pos.x + (Math.random() - .5) * 8, -19, 19), 0, THREE.MathUtils.clamp(e.pos.z + (Math.random() - .5) * 8, -19, 8));
+    const len = Math.hypot(dx, dz) || 1;
+    e.vel.set(walking ? dx / len * 1.1 : 0, e.vel.y - 9 * dt, walking ? dz / len * 1.1 : 0);
+    const bx = e.pos.x, bz = e.pos.z;
+    move(e, dt, .3, 1.75, townSolids);
+    if (walking && Math.hypot(e.pos.x - bx, e.pos.z - bz) < dt * .3) e.goal.copy(e.pos);
+    e.g.position.copy(e.pos);
+    e.g.rotation.set(0, walking ? Math.atan2(dx, dz) : Math.atan2(me.pos.x - e.pos.x, me.pos.z - e.pos.z), 0);
+    e.legs.forEach((l, k) => l.rotation.x = walking ? Math.sin(performance.now() / 160 + k * Math.PI + i) * .55 : 0);
+    if (!walking && (e.wait -= dt) <= 0) {
+      e.wait = 2.5 + Math.random() * 3;
+      const from = e.pos.clone(); from.y += 1.25;
+      const d = chest.clone().sub(from), far = d.length();
+      ray.set(from, d.normalize());
+      const block = ray.intersectObject(town, true)[0];
+      if (far < 25 && !(block && block.distance < far)) {
+        bang(false);
+        const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([from, chest.clone().add(va.set(Math.random() - .5, -.2, Math.random() - .5))]), new THREE.LineBasicMaterial({ color: 0xff8a5a }));
+        scene.add(line); tracers.push({ line, life: .09 });
+        if (Math.random() < .3) {
+          health -= 12; hurt = 0; navigator.vibrate?.(200); message = 'You are hit!';
+          if (health <= 0) { message = 'You went down with ' + kills + ' kills. Again!'; health = 100; kills = 0; me.pos.set(0, 0, 0); enemies.forEach(spawnEnemy); }
+        }
+      }
+    }
+  });
+}
+function setMode(m) {
+  [...hands, ...pads, tapper].forEach(h => { release(h); h.prev = h.racking = h.mag = null; });
+  gameMode = m;
+  const gtag = m === 'gtag', real = m === 'real';
+  arena.visible = gtag; range.visible = m === 'guns'; town.visible = real;
+  guns.forEach((g, i) => {
+    layDown(g, i); g.visible = !gtag;
+    g.userData.mag = null; g.userData.chambered = false; g.userData.ammo = 30; g.userData.reload = 0;
+    g.userData.magModel.visible = true;
+    if (real) { g.userData.mag = { type: g.userData.type, ammo: 29, g: new THREE.Group(), state: 'gun' }; g.userData.chambered = true; }
+  });
+  // starter magazines become real ones so they can return to the mat after use
+  if (real) guns.forEach((g, i) => { const spare = mags.filter(x => x.type === g.userData.type)[i >> 1]; spare.state = 'gun'; spare.ammo = 29; spare.g.visible = false; g.userData.mag = spare; });
+  mags.forEach(x => { if (x.state !== 'gun' || !real) resetMag(x); });
+  enemies.forEach(e => e.g.visible = real);
+  $('walk').style.display = real ? 'block' : 'none';
+  if (gtag) newRound();
+  else if (real) {
+    me.pos.set(0, 0, 0); me.vel.set(0, 0, 0); health = 100; kills = 0; enemies.forEach(spawnEnemy);
+    handCount = 2; landmarker?.setOptions({ numHands: 2 }); $('count').textContent = 'Track: 2 hands';
+    message = 'Walk in place to move. Grab a gun';
+  } else { camera.position.set(0, 1.6, 0); message = 'Look down and grab a gun'; }
+}
+
+/* ---------- HUD (inside the 3D view so it works in VR) ---------- */
+const hudCanvas = document.createElement('canvas'); hudCanvas.width = 512; hudCanvas.height = 96;
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(.55, .103), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false }));
+hud.position.set(0, .3, -.8); hud.renderOrder = 10; camera.add(hud);
+let hudText = '';
+const ammoText = u => u.type + ' ' + (!u.mag ? 'NO MAG' : !u.chambered && u.mag.ammo > 0 ? 'PULL HANDLE' : !u.chambered ? 'EMPTY' : (u.mag.ammo + 1));
+function drawHud() {
+  const held = [...hands, ...pads, tapper].filter(h => h.gun).map(h => gameMode === 'real' ? ammoText(h.gun.userData) : h.gun.userData.reload > 0 ? 'RELOADING' : h.gun.userData.type + ' ' + h.gun.userData.ammo).join('  |  ');
+  const seen = hands.filter(h => h.seen >= 3 && h.lost < .3);
+  const sub = joyOn ? 'Tracking L: ' + pads[0].src + ', R: ' + pads[1].src + (buttons.set.size ? ' (button)' : '') : seen.length ? seen.length + ' hand' + (seen.length > 1 ? 's' : '') + ' (' + seen.map(h => Math.round(h.score * 100) + '%').join(', ') + ')' : 'no hands seen';
+  const top = gameMode === 'real' ? 'HP ' + Math.max(0, Math.round(health)) + '  K ' + kills + '  ' + (held ? held + '  ' : '') + message : gameMode === 'gtag' ? (me.it ? "YOU'RE IT  " : Math.round(survived) + 's  ') + message : 'SCORE ' + score + '   ' + (held || message);
+  const speed = shownFps ? '  |  ' + shownFps + ' fps, AI ' + aiMs + 'ms' : '';
+  const text = top + '\n' + sub + speed;
+  if (text === hudText) return;
+  hudText = text;
+  const c = hudCanvas.getContext('2d');
+  c.clearRect(0, 0, 512, 96); c.fillStyle = '#000a'; c.fillRect(0, 0, 512, 96);
+  c.textAlign = 'center'; c.fillStyle = '#fff'; c.font = 'bold 30px system-ui'; c.fillText(text.split('\n')[0], 256, 40, 500);
+  c.fillStyle = '#8f8'; c.font = '24px system-ui'; c.fillText(sub + speed, 256, 76, 500);
+  hudTex.needsUpdate = true;
+  $('status').textContent = sub + speed;
+}
+
+/* ---------- loop ---------- */
+let vrMode = false, last = performance.now();
+function update(dt) {
+  headUpdate();
+  camera.updateMatrixWorld(true);
+  try { track(dt); } catch (e) { console.warn(e); }
+
+  buttons = pressedButtons();
+  if (wizard !== null) { wizardTick(); return; }
+  hands.forEach(h => {
+    h.lost += dt;
+    const live = h.seen >= 2 && h.lost < .9;   // 3 frames in a row before it counts
+    h.live = live;
+    h.mesh.group.visible = live;
+    if (h.lost > 4) { h.seen = 0; if (h.gun || h.mag) release(h); }   // keep the gun if the camera blinks
+    if (!live) return;
+    // Steady when still, quick when you move fast
+    // each joint on its own, so one moving finger stays quick while the rest stay steady
+    h.pts.forEach((p, i) => p.lerp(h.goal[i], 1 - Math.exp(-dt * Math.min(60, 9 + p.distanceTo(h.goal[i]) * 1600))));
+    poseHand(h.mesh, h.pts);
+    h.local = (h.local || new THREE.Vector3()).copy(h.pts[9]).add(h.pts[0]).multiplyScalar(.5);
+  });
+  updatePads(dt);
+  const actors = joyOn ? pads : hands;
+
+  actors.forEach(a => {
+    if (!a.live) return;
+    gesture(a, dt, joyOn);
+    if (!joyOn && a.pts) a.dir = (a.dir || new THREE.Vector3()).subVectors(a.pts[5], a.pts[0]).normalize();
+    // keep held things far enough from your eyes to stay visible
+    camera.localToWorld(a.world = (a.world || new THREE.Vector3()).set(a.local.x, a.local.y, Math.min(a.local.z, -.42)));
+  });
+  if (gameMode === 'gtag') updateGtag(dt, actors);
+  else if (gameMode === 'real') updateReal(dt, actors);
+  else actors.forEach(a => {
+    if (!a.live) return;
+    if (!a.gun) {
+      if (a.pick) {
+        const g = gunAt(a.world, .35) || (joyOn && a.lost > .4 ? gunAt(tmp.set(0, 0, -1).applyMatrix4(camera.matrixWorld), .9) : null);
+        if (g) give(a, g);
+      }
+    } else {
+      // Hands drop by opening wide; Joy-Cons drop by pressing grab again
+      a.openTime = !joyOn && a.open ? a.openTime + dt : 0;
+      if (a.openTime > 1.2 || (joyOn && a.pick)) release(a);
+      else {
+        orientGun(a.gun, a.world, a.dir, dt);
+        if (!a.trigger) a.ready = true;
+        else if (a.ready) fire(a.gun);
+      }
+    }
+  });
+
+  if (tapper.gun) {
+    holdPos.set(.13, -.16, -.4); camera.localToWorld(holdPos);
+    orientGun(tapper.gun, holdPos);
+    if (tapper.down && (vrMode || moved < 12)) fire(tapper.gun);
+  }
+
+  let d = 0;
+  [...hands, ...pads, tapper].forEach(h => {
+    const gun = h.gun;
+    if (!gun || d > 1) return;
+    ray.set(gun.userData.flash.getWorldPosition(new THREE.Vector3()), new THREE.Vector3(0, 0, -1).applyQuaternion(gun.quaternion));
+    const hit = ray.intersectObjects(gameMode === 'real' ? [town, ...enemies.map(e => e.g)] : targets.map(t => t.g), true)[0];
+    dots[d].position.copy(hit ? hit.point : ray.ray.at(10, tmp)); dots[d].visible = true; d++;
+  });
+  for (; d < 2; d++) dots[d].visible = false;
+
+  guns.forEach(g => {
+    const u = g.userData;
+    u.flash.visible = u.cool > u.rate * .5;
+    u.cool -= dt; u.kick = Math.max(0, u.kick - dt * 5);
+    if (u.reload > 0) { u.reload -= dt; if (u.reload <= 0) u.ammo = 30; }
+  });
+  targets.forEach((t, i) => {
+    t.down -= dt;
+    t.face.rotation.x += ((t.down > 0 ? -1.5 : 0) - t.face.rotation.x) * Math.min(1, dt * 12);
+    if (t.move) t.g.position.x = t.baseX + Math.sin(performance.now() / 1000 * t.move + i) * 1.5;
+  });
+  for (let i = tracers.length - 1; i >= 0; i--) {
+    if ((tracers[i].life -= dt) < 0) { scene.remove(tracers[i].line); tracers[i].line.geometry.dispose(); tracers[i].line.material.dispose(); tracers.splice(i, 1); }
+  }
+  drawHud();
+}
+
+const stereo = new THREE.StereoCamera(); stereo.eyeSep = .064;
+function render() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setScissorTest(true);
+  if (vrMode) {
+    camera.aspect = w / h; camera.fov = 80; camera.updateProjectionMatrix(); camera.updateMatrixWorld(true);
+    stereo.aspect = .5; stereo.update(camera);
+    [stereo.cameraL, stereo.cameraR].forEach((c, i) => {
+      renderer.setViewport(i * w / 2, 0, w / 2, h); renderer.setScissor(i * w / 2, 0, w / 2, h);
+      renderer.render(scene, c);
+    });
+    return;
+  }
+  camera.aspect = w / h; camera.fov = 70; camera.updateProjectionMatrix();
+  renderer.setViewport(0, 0, w, h); renderer.setScissor(0, 0, w, h);
+  renderer.render(scene, camera);
+  if (wizard !== null || fast) return;
+  const first = hands.find(x => x.mesh.group.visible);
+  pHand.group.visible = !!first;
+  if (first) {
+    const c = first.pts[9];
+    poseHand(pHand, first.pts.map(p => p.clone().sub(c)));
+  }
+  pivot.rotation.y = Math.sin(performance.now() / 900) * 1.2;
+  const s = Math.min(220, w * .3, h * .5);
+  renderer.setViewport(w - s - 8, 8, s, s); renderer.setScissor(w - s - 8, 8, s, s);
+  renderer.render(preview, pCam);
+}
+function loop(now) {
+  if (!running) return;
+  const dt = Math.min((now - last) / 1000, .05); last = now;
+  frameTime += dt;
+  if (++frames === 45) {   // lower the sharpness when the frame rate drops
+    const fps = frames / frameTime;
+    const q = fps < 40 ? Math.max(.55, quality - .15) : fps > 55 ? Math.min(sharpMax(), quality + .1) : quality;
+    shownFps = Math.round(fps);
+    if (q !== quality) { quality = q; renderer.setPixelRatio(q); resize(); }
+    frames = frameTime = 0;
+  }
+  update(dt); render();
+  requestAnimationFrame(loop);
+}
+const resize = () => renderer.setSize(innerWidth, innerHeight);
+addEventListener('resize', resize); resize();
+
+/* ---------- menu ---------- */
+let wake;
+async function start(vr) {
+  $('err').textContent = 'Starting camera and hand AI... (first time takes a bit)';
+  vrMode = vr;
+  for (const E of [window.DeviceOrientationEvent, window.DeviceMotionEvent])
+    E?.requestPermission?.().catch(() => {});
+  audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume();
+  if (vr) {
+    try { await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); } catch {}
+    try { wake = await navigator.wakeLock.request('screen'); } catch {}
+  }
+  let problem = '';
+  try { await startCamera(); } catch (e) { problem = 'Camera blocked (' + e.name + '). Open this from an https link in Chrome and allow the camera.'; }
+  if (!problem && wizard === null) try { await loadAI(); } catch (e) { console.error(e); problem = 'The hand AI did not load. Check your internet and try again.'; }
+  $('err').textContent = problem;
+  if (problem) message = 'No camera: tap to grab and shoot';
+  $('menu').style.display = problem ? 'flex' : 'none';
+  if (problem && !$('skip')) {
+    const b = document.createElement('button'); b.id = 'skip'; b.className = 'alt'; b.textContent = 'Play without hands (tap)';
+    b.onclick = () => $('menu').style.display = 'none'; $('menu').appendChild(b);
+  }
+  document.body.classList.toggle('vr', vr);
+  $('bar').style.display = 'flex';
+  $('cam').style.display = 'block';
+  $('status').style.display = 'block';
+  setMode(gameMode);
+  setTimeout(recenter, 900);
+  if (!running) { running = true; last = performance.now(); requestAnimationFrame(loop); }
+}
+const label = () => $('pick').textContent = 'Camera: ' + (facing === 'user' ? 'FRONT' : 'BACK');
+$('goVR').onclick = () => start(true);
+$('goFlat').onclick = () => start(false);
+$('pick').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; label(); };
+$('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user'; label();
+  try { await startCamera(); } catch { message = 'Could not flip camera'; }
+};
+$('center').onclick = recenter;
+const speedLabel = () => $('speed').textContent = fast ? 'Speed: FAST' : 'Speed: PRETTY';
+speedLabel();
+$('speed').onclick = () => {
+  fast = !fast; speedLabel();
+  quality = sharpMax(); renderer.setPixelRatio(quality); resize();
+  allHands.forEach(h => setStyle(h, handStyle));
+};
+$('count').onclick = () => {
+  handCount = handCount === 2 ? 1 : 2;
+  $('count').textContent = 'Track: ' + handCount + (handCount === 2 ? ' hands' : ' hand (fastest)');
+  landmarker?.setOptions({ numHands: handCount });
+};
+const camSizes = ['', 'hugecam', 'smallcam'];
+let camSize = 0;
+$('size').onclick = () => {
+  if (camSizes[camSize]) document.body.classList.remove(camSizes[camSize]);
+  camSize = (camSize + 1) % camSizes.length;
+  if (camSizes[camSize]) document.body.classList.add(camSizes[camSize]);
+};
+$('style').onclick = () => {
+  handStyle = handStyle === 'skin' ? 'holo' : 'skin';
+  allHands.forEach(h => setStyle(h, handStyle));
+  $('style').textContent = 'Hands: ' + (handStyle === 'holo' ? 'HOLOGRAM' : 'SKIN');
+};
+$('mode').onclick = () => {
+  const order = ['guns', 'gtag', 'real'];
+  gameMode = order[(order.indexOf(gameMode) + 1) % 3];
+  $('mode').textContent = 'Mode: ' + { guns: 'GUNS', gtag: 'GTAG', real: 'REALISTIC' }[gameMode];
+};
+['pointerdown', 'pointerup', 'pointercancel', 'pointerleave'].forEach(n => $('walk').addEventListener(n, () => walkHeld = n === 'pointerdown'));
+$('joy').onclick = () => { joyOn = !joyOn; $('joy').textContent = 'Joy-Cons: ' + (joyOn ? 'ON' : 'OFF'); };
+$('setup').onclick = async () => {
+  joyOn = true; wizard = 0; held = pressedButtons().set;
+  await start(false);
+  if ($('err').textContent) { wizard = null; return; }
+  document.body.classList.add('wizard'); showStep();
+};
+$('wskip').onclick = () => { wizard++; showStep(); };
+$('exit').onclick = () => {
+  running = false; stream?.getTracks().forEach(t => t.stop()); stream = null; wake?.release();
+  [...hands, ...pads, tapper].forEach(release);
+  wizard = null; document.body.classList.remove('wizard');
+  document.body.classList.remove('vr'); $('menu').style.display = 'flex';
+  ['bar', 'cam', 'status', 'walk'].forEach(i => $(i).style.display = 'none');
+  if (document.fullscreenElement) document.exitFullscreen();
+};
+</script>
+</body>
+</html>
